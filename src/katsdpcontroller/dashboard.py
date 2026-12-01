@@ -20,6 +20,7 @@ import asyncio
 import functools
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -359,6 +360,8 @@ class Dashboard:
         return app
 
     def start(self, host, port):
+        # Dash lets $PORT override the port argument; the launcher sets PORT=PORT0 (katcp)
+        os.environ.pop("PORT", None)
         thread = threading.Thread(
             target=self._app.run_server,
             kwargs={"port": port, "host": "0.0.0.0" if not host else host},
