@@ -871,11 +871,6 @@ class SubarrayProduct:
         future = asyncio.get_running_loop().create_future()
         for task in self.physical_graph:
             if isinstance(task, tasks.ProductPhysicalTaskMixin):
-                # V Engine currently doesn't support this check, as it only starts after the
-                # capture-start signal.
-                # TODO(NGC-1977): Improve this.
-                if task.logical_node.task_type == "v":
-                    continue
                 sensor = self.sdp_controller.sensors.get(f"{task.name}.rx.device-status")
                 if sensor is not None and sensor.status != Sensor.Status.NOMINAL:
                     sensors.append(sensor)
@@ -942,6 +937,11 @@ class SubarrayProduct:
             telstate_node.host = self.telstate_node.host
             telstate_node.address = self.telstate_node.address
             telstate_node.ports = dict(self.telstate_node.ports)
+            for stream in capture_block.configuration.by_class(product_config.VdifStream):
+                recorder_node = self._nodes.get(f"vlbi.{stream.name}")
+                vlbimeta_node = nodes.get(f"vlbimeta.{stream.name}")
+                if recorder_node is not None and vlbimeta_node is not None:
+                    vlbimeta_node.logical_node.host = recorder_node.host
             # This doesn't actually run anything, just marks the fake telstate node
             # as READY. It could block for a while behind real tasks in the batch
             # queue, but that doesn't matter because our real tasks will block too.
@@ -1059,8 +1059,6 @@ class SubarrayProduct:
                 # To prevent trying again if we get a second forced-deconfigure.
                 self.current_capture_block = None
                 await self._capture_done_impl(capture_block)
-            except asyncio.CancelledError:
-                raise
             except Exception:
                 logger.exception(
                     "Failed to issue capture-done during shutdown request. "
@@ -1181,8 +1179,6 @@ class SubarrayProduct:
             await self._capture_done_impl(capture_block)
             if self.state == ProductState.ERROR and not error_expected:
                 raise FailReply("Subarray product went into ERROR while stopping capture")
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             self.state = ProductState.ERROR
             done_exc = exc
@@ -1599,6 +1595,16 @@ class SubarrayProduct:
 
         nodes = list(self.find_nodes(streams=[stream]))
         args: List[Any] = []
+
+        node = self.find_multicast_node(stream_name)
+        if node.logical_node.initial_transmit_state == TransmitState.UP:
+            # NOTE: MeerKAT Extension CBF-CAM ICD outlines criteria for this. Additionally,
+            # GpucbfTACV streams cannot be stopped if they are required by GpucbfTARV streams.
+            action = "start" if start else "stop"
+            raise FailReply(
+                f"Cannot {action} stream {stream_name!r} because it is required by another stream"
+            )
+
         if start:
             start_timestamp = 0
             for sensor in self.sdp_controller.sensors.values():
@@ -1631,7 +1637,6 @@ class SubarrayProduct:
             # The V-engine does not require the stream name for this request
             await self._multi_request(nodes, itertools.repeat(("capture-stop", *args)))
 
-        node = self.find_multicast_node(stream_name)
         node.transmit_state = TransmitState.UP if start else TransmitState.DOWN
 
     def capture_list(self) -> Sequence[generator.PhysicalMulticast]:

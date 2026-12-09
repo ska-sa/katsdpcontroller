@@ -22,6 +22,7 @@ import logging
 import math
 import os.path
 import re
+import shlex
 import time
 import urllib.parse
 from typing import (
@@ -123,6 +124,8 @@ IMAGES = frozenset(
         "katsdpdatawriter",
         "katsdpmetawriter",
         "katsdptelstate",
+        "katsdpvlbi",
+        "vlbimeta",
     ]
 )
 #: Number of bytes used by spectral imager per visibility
@@ -412,18 +415,14 @@ def _make_dsim(
     dsim.interfaces[0].bandwidth_out = sum(stream.data_rate() for stream in streams)
     dsim.command = [
         "dsim",
-        "--interface",
-        "{interfaces[gpucbf].name}",
-        "--adc-sample-rate",
-        str(streams[0].adc_sample_rate),
-        "--ttl",
-        "4",
-        "--sync-time",
-        str(streams[0].sync_time),
-        "--katcp-port",
-        "{ports[port]}",
-        "--prometheus-port",
-        "{ports[prometheus]}",
+        "--interface={interfaces[gpucbf].name}",
+        f"--adc-sample-rate={streams[0].adc_sample_rate}",
+        "--ttl=4",
+        f"--sample-bits={streams[0].bits_per_sample}",
+        f"--heap-samples={streams[0].samples_per_heap}",
+        f"--sync-time={streams[0].sync_time}",
+        "--katcp-port={ports[port]}",
+        "--prometheus-port={ports[prometheus]}",
     ]
     dsim.sensor_renames["sync-time"] = [f"{stream.name}.sync-time" for stream in streams]
     # Allow dsim task to set a realtime scheduling priority itself
@@ -442,12 +441,9 @@ def _make_dsim(
         # of signals.
         dsim.cores = ["main", "send", None, None]
         dsim.command = dsim.command + [
-            "--affinity",
-            "{cores[send]}",
-            "--comp-vector",
-            "{cores[send]}",
-            "--main-affinity",
-            "{cores[main]}",
+            "--affinity={cores[send]}",
+            "--comp-vector={cores[send]}",
+            "--main-affinity={cores[main]}",
         ]
     if ibv:
         dsim.capabilities.append("NET_RAW")  # For ibverbs raw QPs
@@ -776,13 +772,17 @@ def _make_fgpu(
         fgpu.image = "katgpucbf"
         fgpu.fake_katcp_server_cls = FakeFgpuDeviceServer
         fgpu.mem = 1700  # Actual use is currently around 1.6GB when using narrowband
+        # When doing experiments with higher bandwidths than are supported in
+        # production, use a second core for receiving data.
+        recv_cpus = 1 if stream.adc_sample_rate <= _MAX_ADC_SAMPLE_RATE else 2
         if not configuration.options.develop.less_resources:
-            fgpu.cpus = 3
-            fgpu.cores = ["recv", "send", "python"]
+            fgpu.cpus = 2 + recv_cpus
+            # ignore is to work around https://github.com/python/mypy/issues/21710
+            fgpu.cores = [f"recv{i}" for i in range(recv_cpus)] + ["send", "python"]  # type: ignore
             fgpu.numa_nodes = 1.0  # It's easily starved of bandwidth
             taskset = ["taskset", "-c", "{cores[python]}"]
         else:
-            fgpu.cpus = 3 * stream.adc_sample_rate / _MAX_ADC_SAMPLE_RATE
+            fgpu.cpus = (2 + recv_cpus) * min(1.0, stream.adc_sample_rate / _MAX_ADC_SAMPLE_RATE)
             taskset = []
         fgpu.ports = ["port", "prometheus", "aiomonitor", "aiomonitor_webui", "aioconsole"]
         fgpu.wait_ports = ["port", "prometheus"]
@@ -814,6 +814,8 @@ def _make_fgpu(
                 "--send-interface={interfaces[gpucbf].name}",
                 f"--send-packet-payload={GPUCBF_PACKET_PAYLOAD_BYTES}",
                 f"--adc-sample-rate={srcs[0].adc_sample_rate}",
+                f"--dig-sample-bits={srcs[0].bits_per_sample}",
+                f"--recv-packet-samples={srcs[0].samples_per_heap}",
                 f"--feng-id={i}",
                 f"--array-size={n_engines}",
                 f"--sync-time={srcs[0].sync_time}",
@@ -853,9 +855,10 @@ def _make_fgpu(
                 ),
             ]
 
+        recv_cores_template = ",".join(f"{{cores[recv{i}]}}" for i in range(recv_cpus))
         if not configuration.options.develop.less_resources:
             fgpu.command += [
-                "--recv-affinity={cores[recv]}",
+                f"--recv-affinity={recv_cores_template}",
                 "--send-affinity={cores[send]}",
             ]
         fgpu.capabilities.append("SYS_NICE")  # For schedrr
@@ -870,7 +873,7 @@ def _make_fgpu(
                 # Use the core numbers as completion vectors. This ensures that
                 # multiple instances on a machine will use distinct vectors.
                 fgpu.command += [
-                    "--recv-comp-vector={cores[recv]}",
+                    f"--recv-comp-vector={recv_cores_template}",
                     "--send-comp-vector={cores[send]}",
                 ]
         fgpu.command += streams[0].command_line_extra
@@ -945,6 +948,17 @@ def _make_fgpu(
 
     _add_task_sensors(g, streams, task_names)
     return fgpu_group
+
+
+def _has_downstream_dependencies(
+    src_stream: product_config.Stream,
+    dst_streams: Sequence[product_config.Stream],
+) -> bool:
+    """Check if `src_stream` is used by any of the `dst_streams`."""
+    for dst_stream in dst_streams:
+        if src_stream in dst_stream.src_streams:
+            return True
+    return False
 
 
 def _make_xbgpu(
@@ -1268,6 +1282,8 @@ def _make_xbgpu(
     recv_buffer = free_chunks * chunk_size
 
     task_names = []
+    # Needed for send_enabled command-line arg for beam data streams
+    vgpu_streams = configuration.by_class(product_config.GpucbfTiedArrayResampledVoltageStream)
     for i in range(n_engines):
         # One engine per section of the band
         xbgpu = ProductLogicalTask(f"{base_name}.{i}", streams=streams, index=i)
@@ -1294,7 +1310,7 @@ def _make_xbgpu(
                 "gpucbf",
                 infiniband=ibv,
                 multicast_in={acv.name},
-                multicast_out={(stream, i) for stream in streams},
+                multicast_out={(stream.name, i) for stream in streams},
             )
         ]
         xbgpu.interfaces[0].bandwidth_in = acv.data_rate() / n_engines
@@ -1370,7 +1386,7 @@ def _make_xbgpu(
             ]
         )
 
-        for stream in streams:
+        for stream, dst_multicast in zip(streams, dst_multicasts):
             if isinstance(stream, product_config.GpucbfBaselineCorrelationProductsStream):
                 output_config = {
                     "name": escape_format(stream.name),
@@ -1387,6 +1403,13 @@ def _make_xbgpu(
                     "dst": f"{{endpoints_vector[multicast.{stream.name}_spead][{i}]}}",
                     "pol": stream.src_pol,
                 }
+                if _has_downstream_dependencies(stream, vgpu_streams):
+                    output_config["send_enabled"] = True
+                    dst_multicast.initial_transmit_state = TransmitState.UP
+                else:
+                    output_config["send_enabled"] = False
+                    # initial_transmit_state is already initialised to TransmitState.DOWN
+
                 if stream.dither is not None:
                     output_config["dither"] = stream.dither
                 xbgpu.command += [
@@ -1492,6 +1515,8 @@ def _make_vgpu(
     n_engines = 1
     n_substreams = 1
     n_recv_batches_per_chunk = 8  # TODO: Revisit once vgpu is complete
+    n_samples_per_frame = defaults.VGPU_SAMPLES_PER_FRAME
+    threshold = [defaults.VGPU_THRESHOLD]
     acv = stream.antenna_channelised_voltage
     sync_time = acv.sources(0)[0].sync_time
     tacv = stream.tied_array_channelised_voltage
@@ -1597,13 +1622,45 @@ def _make_vgpu(
             default=json.dumps(stream.pols),
             initial_status=Sensor.Status.NOMINAL,
         ),
+        Sensor(
+            int,
+            f"{stream.name}.n-samples-per-frame",
+            "Number of samples per frame in the stream.",
+            default=n_samples_per_frame,
+            initial_status=Sensor.Status.NOMINAL,
+        ),
     ]
+
+    for i, val in enumerate(threshold, start=1):
+        stream_sensors.append(
+            Sensor(
+                float,
+                f"{stream.name}.quantisation-threshold-{i}",
+                "Voltage threshold between the quantisation levels, in units of RMS voltage.",
+                default=val,
+                initial_status=Sensor.Status.NOMINAL,
+            )
+        )
 
     for ss in stream_sensors:
         g.graph["stream_sensors"].add(ss)
+    # Observed data
+    # +-------------------------------------+
+    # |Narrowband         |16   |8    |4    |
+    # +-------------------------------------+
+    # |Bandwidth  (MHz)   |32   |64   |128  |
+    # |vgpu cpu usage (%) |12   |21   |42   |
+    # |vgpu res memory(M) |1200 |1299 |1629 |
+    # |vgpu gpu usage (%) |15   |29   |45   |
+    # |vgpu gpu memory(M) |2964 |3956 |6152 |
+    # +-------------------------------------+
+    bandwidth_mhz = stream.bandwidth * 1e-6
+    # Estimate required cpu resources
+    vgpu.cpus = (0.315 * bandwidth_mhz + 5) / 100
 
-    vgpu.cpus = 2.0
-    vgpu.mem = 8192
+    # Estimate required host memory
+    vgpu.mem = round(4.6 * bandwidth_mhz) + 1435
+
     vgpu.ports = ["port", "prometheus", "aiomonitor", "aiomonitor_webui", "aioconsole"]
     vgpu.wait_ports = ["port", "prometheus"]
     if not configuration.options.develop.less_resources:
@@ -1618,7 +1675,9 @@ def _make_vgpu(
         scheduler.InterfaceRequest(
             "gpucbf",
             infiniband=ibv,
-            multicast_in={src_stream.name for src_stream in stream.src_streams},
+            multicast_in={
+                (src_stream.name, i) for src_stream in tacv for i in range(src_stream.n_substreams)
+            },
             multicast_out={stream.name},
         )
     ]
@@ -1626,12 +1685,18 @@ def _make_vgpu(
         stream.tied_array_channelised_voltage[0].data_rate() / n_engines
     )
     vgpu.interfaces[0].bandwidth_out = stream.data_rate() / n_engines
-
     vgpu.gpus = [scheduler.GPURequest()]
-    # TODO: To ensure vgpu doesn't share the GPU with anything else.
-    # Revisit once vgpu is complete.
-    vgpu.gpus[0].compute = 1.0
-    vgpu.gpus[0].mem = _mb(6e9)  # TODO: 6 GB for now; revisit once vgpu is complete
+
+    # Estimate required GPU usage
+    vgpu.gpus[0].compute = (0.303 * bandwidth_mhz + 17) / 100
+
+    # Estimate required GPU memory
+    vgpu.gpus[0].mem = round(33.4 * bandwidth_mhz) + 2766
+
+    # Enforce GPU memory limit in CUDA
+    vgpu.taskinfo.command.environment.setdefault("variables", []).append(
+        {"name": "CUPY_GPU_MEMORY_LIMIT", "value": vgpu.gpus[0].mem * 1024**2}
+    )
 
     vgpu.command = (
         ["schedrr"]
@@ -1649,12 +1714,12 @@ def _make_vgpu(
             "--recv-pols=-y,+x",
             f"--send-bandwidth={stream.bandwidth}",
             f"--send-pols={','.join(stream.pols)}",
-            f"--send-samples-per-frame={defaults.VGPU_SAMPLES_PER_FRAME}",
+            f"--send-samples-per-frame={n_samples_per_frame}",
             f"--send-station={stream.station_id}",
             f"--fir-taps={defaults.VGPU_FIR_TAPS}",
             f"--hilbert-taps={defaults.VGPU_HILBERT_TAPS}",
             f"--passband={defaults.VGPU_PASSBAND}",
-            f"--threshold={defaults.VGPU_THRESHOLD}",
+            f"--threshold={threshold[0]}",
             f"--power-int-time={defaults.VGPU_POWER_INT_TIME}",
             "--recv-interface={interfaces[gpucbf].name}",
             "--send-interface={interfaces[gpucbf].name}",
@@ -1728,6 +1793,80 @@ def _make_vgpu(
     _add_task_sensors(g, [stream], [vgpu.name])
 
     return vgpu
+
+
+def _make_vlbi(
+    g: networkx.MultiDiGraph, configuration: Configuration, stream: product_config.VdifStream
+) -> scheduler.LogicalNode:
+    """Create a capture-time VLBI recorder task for a VDIF stream."""
+    source_stream = stream.source_stream
+    develop = configuration.options.develop
+    source_multicast = find_node(g, "multicast." + source_stream.name)
+    assert isinstance(source_multicast, LogicalMulticast)
+    task = ProductLogicalTask(f"vlbi.{stream.name}", streams=[stream])
+    task.subsystem = "sdp"
+    task.cpus = 2.0
+    task.mem = 8 * 1024
+    size_bytes = getattr(source_stream, "size", None)
+    if size_bytes is not None:
+        task.disk = _mb(1024 * size_bytes + 1024)
+    task.interfaces = [
+        scheduler.InterfaceRequest(
+            "cbf",
+            affinity=not develop.disable_ibverbs,
+            infiniband=not develop.disable_ibverbs,
+            multicast_in={source_stream.name},
+        )
+    ]
+    task.interfaces[0].bandwidth_in = source_stream.data_rate()
+    task.volumes = [DATA_VOL]
+    task.image = "katsdpvlbi"
+    task.katsdpservices_config = False
+    task.katsdpservices_logging = False
+    task.pass_telstate = False
+    task.metadata_katcp_sensors = False
+    task.transitions = CAPTURE_TRANSITIONS
+    task.ports = ["port"]
+    task.wait_ports = ["port"]
+    payload_bytes = (defaults.VGPU_SAMPLES_PER_FRAME * source_stream.bits_per_sample) // 8
+    frame_bytes = 32 + payload_bytes
+    n_threads = source_stream.n_chans * len(source_stream.pols)
+    j5a_mode = f"vdif_{payload_bytes}-{frame_bytes}-{source_stream.bits_per_sample}-{n_threads}"
+    command_lines = [
+        'endpoint="$1"',
+        'katcp_port="$2"',
+        'export J5A_NETPORT="${{endpoint/:/@}}"',
+        f"export J5A_PROTOCOL={develop.vlbi_recorder_protocol}",
+        f"export J5A_MODE={j5a_mode}",
+        'export J5A_CBF_INTERFACE="{interfaces[cbf].name}"',
+        'export KATCP_PORT="$katcp_port"',
+        "export KATCP_ENABLE=true",
+        "export AUTOSTART_RECORD=false",
+        f"export DISK_PATHS={escape_format(DATA_VOL.container_path)}",
+        f"export VLBI_STREAM_NAME={escape_format(shlex.quote(stream.name))}",
+    ]
+    if frame_bytes + 8 > 1500:
+        command_lines.append("export J5A_MTU=9000")
+        command_lines.append("export J5A_BUFF_SND=268435456")
+    command_lines.append("exec /usr/local/bin/entrypoint.sh")
+    task.command = [
+        "bash",
+        "-ceu",
+        "\n".join(command_lines),
+        "_",
+        f"{{endpoints[multicast.{source_stream.name}_vdif]}}",
+        "{ports[port]}",
+    ]
+    g.add_node(task)
+    g.add_edge(
+        task,
+        source_multicast,
+        port="vdif",
+        depends_resolve=True,
+        depends_init=True,
+        depends_ready=True,
+    )
+    return task
 
 
 def _make_cbf_simulator(
@@ -2924,12 +3063,18 @@ def build_logical_graph(
         stream_sensors=stream_sensors,
     )
 
-    # Add SPEAD endpoints to the graph.
+    # Add external stream endpoints to the graph.
     for stream in configuration.streams:
         if isinstance(stream, (product_config.CbfStream, product_config.DigBasebandVoltageStream)):
             url = stream.url
-            if url.scheme == "spead":
-                node = LogicalMulticast(stream.name, endpoint=Endpoint(url.host, url.port))
+            if isinstance(stream, product_config.CbfTiedArrayResampledVoltageStream):
+                port_name = "vdif"
+            else:
+                port_name = "spead"
+            if url.scheme == port_name:
+                node = LogicalMulticast(
+                    stream.name, endpoint=Endpoint(url.host, url.port), port_name=port_name
+                )
                 g.add_node(node)
 
     # cam2telstate node (optional: if we're simulating, we don't need it)
@@ -2939,9 +3084,14 @@ def build_logical_graph(
         cam2telstate = _make_cam2telstate(g, configuration, cam_http[0])
 
     # Simulators
-    def dsim_key(stream: product_config.SimDigBasebandVoltageStream) -> Tuple[str, float]:
+    def dsim_key(stream: product_config.SimDigBasebandVoltageStream) -> Tuple[str, float, int, int]:
         """Key for dsim streams that should be run in the same process."""
-        return (stream.antenna.name, stream.adc_sample_rate)
+        return (
+            stream.antenna.name,
+            stream.adc_sample_rate,
+            stream.bits_per_sample,
+            stream.samples_per_heap,
+        )
 
     for dig_streams in _groupby(
         configuration.by_class(product_config.SimDigBasebandVoltageStream), key=dsim_key
@@ -2975,6 +3125,8 @@ def build_logical_graph(
         )
     for vgpu_stream in configuration.by_class(product_config.GpucbfTiedArrayResampledVoltageStream):
         _make_vgpu(g, configuration, vgpu_stream)
+    for vdif_stream in configuration.by_class(product_config.VdifStream):
+        _make_vlbi(g, configuration, vdif_stream)
 
     # Pair up spectral and continuum L0 outputs
     l0_done = set()
@@ -3522,6 +3674,38 @@ def _make_spectral_imager_report(
     return report
 
 
+def _make_vlbimeta(
+    g: networkx.MultiDiGraph,
+    configuration: Configuration,
+    capture_block_id: str,
+    stream: product_config.VdifStream,
+    dataset_stream: product_config.VisStream,
+) -> scheduler.LogicalNode:
+    """Create a post-processing task for VLBI metadata extraction."""
+    task = ProductLogicalTask(f"vlbimeta.{stream.name}", streams=[stream])
+    task.subsystem = "sdp"
+    task.cpus = 1.0
+    task.mem = 4 * 1024
+    task.volumes = [DATA_VOL]
+    task.image = "vlbimeta"
+    task.katsdpservices_config = False
+    task.katsdpservices_logging = False
+    task.pass_telstate = True
+    task.metadata_katcp_sensors = False
+    task.command = [
+        "vlbimeta.py",
+        escape_format(DATA_VOL.container_path),
+        escape_format(capture_block_id),
+        escape_format(stream.name),
+        "--dataset-stream-name",
+        escape_format(dataset_stream.name),
+        "--mode",
+        configuration.options.vlbimeta.mode,
+    ]
+    g.add_node(task)
+    return task
+
+
 async def build_postprocess_logical_graph(
     configuration: Configuration,
     capture_block_id: str,
@@ -3544,6 +3728,28 @@ async def build_postprocess_logical_graph(
             g, configuration, capture_block_id, cstream, telstate, telstate_endpoint, target_mapper
         )
 
+    cal_streams = list(configuration.by_class(product_config.CalStream))
+    if len(cal_streams) == 1:
+        vlbimeta_dataset_stream = cal_streams[0].vis
+    else:
+        vis_streams = list(configuration.by_class(product_config.VisStream))
+        if len(vis_streams) != 1:
+            raise ValueError(
+                "vlbimeta currently requires either exactly one sdp.cal stream or exactly one "
+                "sdp.vis stream"
+            )
+        vlbimeta_dataset_stream = vis_streams[0]
+
+    for vdif_stream in configuration.by_class(product_config.VdifStream):
+        if configuration.options.vlbimeta.mode != "disabled":
+            _make_vlbimeta(
+                g,
+                configuration,
+                capture_block_id,
+                vdif_stream,
+                vlbimeta_dataset_stream,
+            )
+
     # Note: this must only be run after all the sdp.continuum_image nodes have
     # been created, because spectral imager nodes depend on continuum imager
     # nodes.
@@ -3564,6 +3770,10 @@ async def build_postprocess_logical_graph(
             seen.add(node.name)
             assert node.image in IMAGES, f"{node.image} missing from IMAGES"
             # Connect every task to telstate
+            if node.pass_telstate:
+                node.command.extend(
+                    ["--telstate", "{endpoints[telstate_telstate]}", "--name", node.name]
+                )
             g.add_edge(node, telstate_node, port="telstate", depends_ready=True, depends_kill=True)
 
     return g
